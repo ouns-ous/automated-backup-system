@@ -8,7 +8,7 @@ from datetime import datetime
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 from automated_backup.config import BackupConfig
 from automated_backup.engine import BackupEngine
@@ -68,29 +68,37 @@ class BackupDoctor:
             "orphaned_manifests": orphaned_manifests,
         }
 
-    def run_diagnostics(self) -> Dict[str, Any]:
+    def run_diagnostics(self, password: Optional[str] = None) -> Dict[str, Any]:
         """Run full vault diagnostics: verification, chain checks, orphan scan, and dedupe audit."""
         snapshots = self.engine.get_existing_snapshots()
         snap_by_id = {s["snapshot_id"]: s for s in snapshots if "snapshot_id" in s}
 
         verification_results: List[Dict[str, Any]] = []
         corrupt_snapshots: List[str] = []
+        locked_snapshots: List[str] = []
         broken_chains: List[Dict[str, Any]] = []
 
         # 1. Verify every snapshot archive and embedded file checksums
         verified_map: Dict[str, bool] = {}
+        locked_map: Dict[str, bool] = {}
         for snap in snapshots:
             sid = snap["snapshot_id"]
-            vres = self.engine.verify_snapshot(sid)
+            vres = self.engine.verify_snapshot(sid, password=password)
             is_valid = bool(vres.get("valid"))
+            is_locked = bool(vres.get("locked"))
             verified_map[sid] = is_valid
+            locked_map[sid] = is_locked
             verification_results.append({
                 "snapshot_id": sid,
                 "type": snap.get("type"),
+                "encrypted": bool(snap.get("encrypted", False)),
+                "locked": is_locked,
                 "valid": is_valid,
                 "error": vres.get("error"),
             })
-            if not is_valid:
+            if is_locked:
+                locked_snapshots.append(sid)
+            elif not is_valid:
                 corrupt_snapshots.append(sid)
 
         # 2. Verify incremental dependency chains (base_snapshot_id & full_state origin snapshots)
@@ -103,7 +111,7 @@ class BackupDoctor:
             if base_id:
                 if base_id not in snap_by_id:
                     missing_deps.add(base_id)
-                elif not verified_map.get(base_id, False):
+                elif not verified_map.get(base_id, False) and not locked_map.get(base_id, False):
                     unhealthy_deps.add(base_id)
 
             for meta in snap.get("full_state", {}).values():
@@ -111,7 +119,7 @@ class BackupDoctor:
                 if origin and origin != sid:
                     if origin not in snap_by_id:
                         missing_deps.add(origin)
-                    elif not verified_map.get(origin, False):
+                    elif not verified_map.get(origin, False) and not locked_map.get(origin, False):
                         unhealthy_deps.add(origin)
 
             if missing_deps or unhealthy_deps:
@@ -143,7 +151,8 @@ class BackupDoctor:
 
         has_critical = bool(corrupt_snapshots or broken_chains)
         has_warning = bool(
-            orphans["orphaned_archives"]
+            locked_snapshots
+            or orphans["orphaned_archives"]
             or orphans["orphaned_manifests"]
             or duplicate_summary["wasted_bytes"] > 0
         )
@@ -161,6 +170,7 @@ class BackupDoctor:
             "health_status": health_status,
             "total_snapshots": len(snapshots),
             "valid_snapshots": sum(1 for v in verified_map.values() if v),
+            "locked_snapshots": locked_snapshots,
             "corrupt_snapshots": corrupt_snapshots,
             "broken_chains": broken_chains,
             "orphaned_archives": orphans["orphaned_archives"],

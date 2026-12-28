@@ -44,20 +44,24 @@ class RetentionManager:
         self,
         retention_count: Optional[int] = None,
         retention_days: Optional[int] = None,
-        dry_run: bool = False
+        dry_run: bool = False,
+        protected_tags: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Prune snapshots according to retention count and age rules.
+        """Prune snapshots according to retention count, age rules, and protected tags.
 
         Args:
             retention_count: Override for config.retention_count.
             retention_days: Override for config.retention_days.
             dry_run: If True, calculates candidates without deleting.
+            protected_tags: Tags whose snapshots (and their base chains) are never pruned.
 
         Returns:
             Dictionary containing pruned snapshot IDs, candidates, and freed bytes.
         """
         count_limit = retention_count if retention_count is not None else self.config.retention_count
         days_limit = retention_days if retention_days is not None else self.config.retention_days
+        tag_list = protected_tags if protected_tags is not None else self.config.protected_tags
+        protected_tag_set = {t.strip().lower() for t in tag_list if t.strip()}
 
         all_snapshots = self.get_snapshots()
         if not all_snapshots:
@@ -66,6 +70,7 @@ class RetentionManager:
                 "retained_count": 0,
                 "pruned_count": 0,
                 "pruned_snapshots": [],
+                "protected_by_tag": [],
                 "freed_bytes": 0,
                 "dry_run": dry_run,
             }
@@ -76,12 +81,18 @@ class RetentionManager:
             s["snapshot_id"] for s in all_snapshots[-count_limit:]
         ) if count_limit > 0 else set()
 
+        protected_by_tag: Set[str] = {
+            s["snapshot_id"]
+            for s in all_snapshots
+            if any(t.lower() in protected_tag_set for t in s.get("tags", []))
+        }
+
         now = datetime.now()
         candidates_to_prune: List[Dict[str, Any]] = []
 
         for s in all_snapshots:
             sid = s["snapshot_id"]
-            if sid in protected_by_count:
+            if sid in protected_by_count or sid in protected_by_tag:
                 continue
 
             # Check age limit if configured
@@ -177,6 +188,7 @@ class RetentionManager:
             "retained_count": len(all_snapshots) - len(final_prune_list),
             "pruned_count": len(final_prune_list),
             "pruned_snapshots": pruned_ids,
+            "protected_by_tag": sorted(protected_by_tag),
             "freed_bytes": freed_bytes,
             "dry_run": dry_run,
         }

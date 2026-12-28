@@ -6,6 +6,7 @@ with full cryptographic integrity verification.
 
 from datetime import datetime
 import fnmatch
+import io
 import json
 import logging
 from pathlib import Path
@@ -14,6 +15,7 @@ import tarfile
 from typing import Any, Dict, List, Optional
 import zipfile
 
+from automated_backup.crypto import decrypt_to_bytes, resolve_password
 from automated_backup.hasher import calculate_file_hash, is_excluded
 
 logger = logging.getLogger(__name__)
@@ -71,6 +73,8 @@ class RestoreEngine:
         exclude_patterns: Optional[List[str]] = None,
         overwrite: bool = True,
         dry_run: bool = False,
+        password: Optional[str] = None,
+        password_env: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Restore a snapshot (or filtered subset) to target directory.
 
@@ -158,8 +162,22 @@ class RestoreEngine:
                     f"Required archive {archive_name} for snapshot {snap_id} is missing!"
                 )
 
+            archive_source: Any = archive_path
+            if snap_manifest.get("encrypted"):
+                resolved_pw = resolve_password(
+                    password=password,
+                    password_env=password_env,
+                    required=True,
+                )
+                archive_bytes = decrypt_to_bytes(
+                    archive_path,
+                    password=resolved_pw,  # type: ignore[arg-type]
+                    aad=snap_id.encode("utf-8"),
+                )
+                archive_source = io.BytesIO(archive_bytes)
+
             if compression == "zip":
-                with zipfile.ZipFile(archive_path, "r") as zf:
+                with zipfile.ZipFile(archive_source, "r") as zf:
                     for rel in rel_paths:
                         dest_file = self._safe_target_path(target, rel)
                         dest_file.parent.mkdir(parents=True, exist_ok=True)
@@ -170,7 +188,12 @@ class RestoreEngine:
 
             elif compression in ("tar.gz", "tar"):
                 mode = "r:gz" if compression == "tar.gz" else "r"
-                with tarfile.open(archive_path, mode=mode) as tf:
+                open_kwargs: Dict[str, Any] = {"mode": mode}
+                if isinstance(archive_source, io.BytesIO):
+                    open_kwargs["fileobj"] = archive_source
+                else:
+                    open_kwargs["name"] = archive_source
+                with tarfile.open(**open_kwargs) as tf:
                     for rel in rel_paths:
                         member = tf.getmember(rel)
                         dest_file = self._safe_target_path(target, rel)

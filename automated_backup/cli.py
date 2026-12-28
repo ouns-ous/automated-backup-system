@@ -14,6 +14,7 @@ from typing import Optional
 
 from automated_backup import __version__
 from automated_backup.config import BackupConfig, create_default_config, load_config
+from automated_backup.crypto import resolve_password
 from automated_backup.dashboard import DashboardGenerator
 from automated_backup.doctor import BackupDoctor
 from automated_backup.engine import BackupEngine
@@ -73,17 +74,25 @@ def main(argv=None) -> int:
     run_parser.add_argument("--dry-run", action="store_true", help="Simulate backup without saving archives")
     run_parser.add_argument("--source", action="append", help="Override source directory (can repeat)")
     run_parser.add_argument("--dest", help="Override backup destination directory")
+    run_parser.add_argument("--encrypt", action="store_true", help="Encrypt archive with AES-256-GCM")
+    run_parser.add_argument("--password", help="Encryption password (or set BYTEVAULT_PASSWORD)")
+    run_parser.add_argument("--password-env", help="Environment variable holding encryption password")
+    run_parser.add_argument("--tag", action="append", help="Tag to attach to snapshot (repeatable)")
+    run_parser.add_argument("--note", help="Optional note describing this snapshot")
 
     # Command: list
     list_parser = subparsers.add_parser("list", help="List recorded snapshots")
     list_parser.add_argument("-c", "--config", help="Path to JSON configuration file")
     list_parser.add_argument("--dest", help="Override backup destination directory")
+    list_parser.add_argument("--tag", help="Filter snapshots by tag")
 
     # Command: verify
     verify_parser = subparsers.add_parser("verify", help="Verify snapshot integrity")
     verify_parser.add_argument("-s", "--snapshot", default="latest", help="Snapshot ID or 'latest'")
     verify_parser.add_argument("-c", "--config", help="Path to JSON configuration file")
     verify_parser.add_argument("--dest", help="Override backup destination directory")
+    verify_parser.add_argument("--password", help="Decryption password for encrypted snapshots")
+    verify_parser.add_argument("--password-env", help="Environment variable holding decryption password")
 
     # Command: restore
     restore_parser = subparsers.add_parser("restore", help="Restore a snapshot to target directory")
@@ -96,12 +105,15 @@ def main(argv=None) -> int:
     restore_parser.add_argument("--exclude", action="append", help="Glob pattern of files to exclude (repeatable)")
     restore_parser.add_argument("--skip-existing", action="store_true", help="Do not overwrite files already in target")
     restore_parser.add_argument("--dry-run", action="store_true", help="Preview restore plan without writing files")
+    restore_parser.add_argument("--password", help="Decryption password for encrypted snapshots")
+    restore_parser.add_argument("--password-env", help="Environment variable holding decryption password")
 
     # Command: prune
     prune_parser = subparsers.add_parser("prune", help="Clean older snapshots according to retention policy")
     prune_parser.add_argument("-c", "--config", help="Path to JSON configuration file")
     prune_parser.add_argument("--keep", type=int, help="Number of snapshots to keep")
     prune_parser.add_argument("--days", type=int, help="Max age in days to retain")
+    prune_parser.add_argument("--protect-tag", action="append", help="Tag protecting snapshots from pruning (repeatable)")
     prune_parser.add_argument("--dry-run", action="store_true", help="Simulate pruning without deleting files")
 
     # Command: watch
@@ -138,6 +150,8 @@ def main(argv=None) -> int:
     history_parser.add_argument("--changes-only", action="store_true", help="Hide UNCHANGED snapshot entries")
     history_parser.add_argument("--restore-snapshot", help="Restore the specified file from this snapshot ID")
     history_parser.add_argument("-t", "--target", help="Target directory when using --restore-snapshot")
+    history_parser.add_argument("--password", help="Decryption password when restoring from encrypted snapshots")
+    history_parser.add_argument("--password-env", help="Environment variable holding decryption password")
 
     # Command: dedupe
     dedupe_parser = subparsers.add_parser("dedupe", help="Analyze duplicate files and storage waste in a snapshot")
@@ -150,6 +164,17 @@ def main(argv=None) -> int:
     doctor_parser.add_argument("-c", "--config", help="Path to JSON configuration file")
     doctor_parser.add_argument("--dest", help="Override backup destination directory")
     doctor_parser.add_argument("--json", action="store_true", help="Output diagnostics report as JSON")
+    doctor_parser.add_argument("--password", help="Decryption password to verify encrypted snapshot contents")
+    doctor_parser.add_argument("--password-env", help="Environment variable holding decryption password")
+
+    # Command: tag
+    tag_parser = subparsers.add_parser("tag", help="Add/remove tags or update notes on an existing snapshot")
+    tag_parser.add_argument("-s", "--snapshot", default="latest", help="Snapshot ID or 'latest'")
+    tag_parser.add_argument("-c", "--config", help="Path to JSON configuration file")
+    tag_parser.add_argument("--dest", help="Override backup destination directory")
+    tag_parser.add_argument("--add", action="append", help="Tag to add (repeatable)")
+    tag_parser.add_argument("--remove", action="append", help="Tag to remove (repeatable)")
+    tag_parser.add_argument("--note", help="Set or update snapshot note")
 
     args = parser.parse_args(argv)
     setup_logging(args.verbose)
@@ -170,9 +195,22 @@ def main(argv=None) -> int:
     if hasattr(args, "source") and args.source:
         config.source_dirs = args.source
 
+    cli_password = resolve_password(
+        password=getattr(args, "password", None),
+        password_env=getattr(args, "password_env", None) or config.password_env,
+        required=False,
+    )
+
     if args.command == "run":
         engine = BackupEngine(config)
-        result = engine.run_backup(force_full=args.full, dry_run=args.dry_run)
+        result = engine.run_backup(
+            force_full=args.full,
+            dry_run=args.dry_run,
+            encrypt=True if args.encrypt else None,
+            password=cli_password,
+            tags=args.tag,
+            note=args.note,
+        )
         print_backup_summary(result)
 
         if not args.dry_run:
@@ -187,7 +225,7 @@ def main(argv=None) -> int:
 
     elif args.command == "list":
         engine = BackupEngine(config)
-        snapshots = engine.get_existing_snapshots()
+        snapshots = engine.get_existing_snapshots(tag=args.tag)
         print_snapshot_list(snapshots)
         return 0
 
@@ -201,11 +239,13 @@ def main(argv=None) -> int:
                 return 1
             target_id = latest["snapshot_id"]
 
-        result = engine.verify_snapshot(target_id)
+        result = engine.verify_snapshot(target_id, password=cli_password)
         if result.get("valid"):
             print(f"Verification PASSED for snapshot: {target_id}")
             print(f"  Archive SHA-256: {result.get('archive_sha256')}")
             print(f"  Files Packed:    {result.get('files_packed')}")
+            if result.get("encrypted"):
+                print("  Encryption:      AES-256-GCM (Authenticated)")
             return 0
         else:
             print(f"Verification FAILED: {result.get('error')}")
@@ -232,6 +272,8 @@ def main(argv=None) -> int:
             exclude_patterns=args.exclude,
             overwrite=not args.skip_existing,
             dry_run=args.dry_run,
+            password=cli_password,
+            password_env=getattr(args, "password_env", None) or config.password_env,
         )
 
         if result.get("status") == "dry_run":
@@ -258,7 +300,8 @@ def main(argv=None) -> int:
         res = retention.prune_snapshots(
             retention_count=args.keep,
             retention_days=args.days,
-            dry_run=args.dry_run
+            dry_run=args.dry_run,
+            protected_tags=args.protect_tag,
         )
         action_word = "Would prune" if args.dry_run else "Pruned"
         print(
@@ -268,6 +311,8 @@ def main(argv=None) -> int:
         )
         if res["pruned_snapshots"]:
             print(f"Pruned snapshots: {', '.join(res['pruned_snapshots'])}")
+        if res.get("protected_by_tag"):
+            print(f"Protected by tag: {', '.join(res['protected_by_tag'])}")
         return 0
 
     elif args.command == "watch":
@@ -338,6 +383,7 @@ def main(argv=None) -> int:
                 file_path=args.pattern,
                 snapshot_id=args.restore_snapshot,
                 target_dir=Path(args.target),
+                password=cli_password,
             )
             print(
                 f"Restored '{args.pattern}' from {res['snapshot_id']} to {res['target_dir']} "
@@ -378,13 +424,15 @@ def main(argv=None) -> int:
 
     elif args.command == "doctor":
         doc = BackupDoctor(config)
-        diag = doc.run_diagnostics()
+        diag = doc.run_diagnostics(password=cli_password)
         if args.json:
             print(json.dumps(diag, indent=2))
         else:
             print(f"\n=== ByteVault Doctor Report: {diag['task_name']} ===")
             print(f"Health Status:      {diag['health_status']}")
             print(f"Snapshots Checked:  {diag['valid_snapshots']} / {diag['total_snapshots']} valid")
+            if diag.get("locked_snapshots"):
+                print(f"Locked Encrypted:   {len(diag['locked_snapshots'])}")
             print(f"Corrupt Snapshots:  {len(diag['corrupt_snapshots'])}")
             print(f"Broken Chains:      {len(diag['broken_chains'])}")
             print(f"Orphaned Archives:  {len(diag['orphaned_archives'])}")
@@ -392,6 +440,20 @@ def main(argv=None) -> int:
             dup = diag["duplicate_summary"]
             print(f"Duplicate Waste:    {format_bytes(dup['wasted_bytes'])} ({dup['duplicate_groups_count']} group(s))\n")
         return 0 if diag["health_status"] != "CRITICAL" else 1
+
+    elif args.command == "tag":
+        engine = BackupEngine(config)
+        updated = engine.update_snapshot_tags(
+            snapshot_id=args.snapshot,
+            add_tags=args.add,
+            remove_tags=args.remove,
+            note=args.note,
+        )
+        print(f"Updated snapshot: {updated['snapshot_id']}")
+        print(f"  Tags: {', '.join(updated.get('tags', [])) or '(none)'}")
+        if updated.get("note"):
+            print(f"  Note: {updated['note']}")
+        return 0
 
     return 0
 

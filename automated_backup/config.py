@@ -22,6 +22,9 @@ class BackupConfig:
     incremental: bool = True
     retention_count: int = 5
     retention_days: Optional[int] = 30
+    encrypt: bool = False
+    password_env: Optional[str] = None
+    protected_tags: List[str] = field(default_factory=lambda: ["pinned", "keep"])
     exclude_patterns: List[str] = field(default_factory=lambda: [
         "*.tmp",
         "*.log",
@@ -52,6 +55,11 @@ class BackupConfig:
         if self.retention_days is not None and self.retention_days < 0:
             raise ValueError("retention_days cannot be negative.")
 
+        if self.encrypt and self.compression.lower() == "none":
+            raise ValueError(
+                "Encryption requires an archive format ('zip', 'tar.gz', or 'tar'), not 'none'."
+            )
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert config to dictionary representation."""
         return asdict(self)
@@ -69,6 +77,11 @@ class BackupConfig:
             retention_days=(
                 int(data["retention_days"]) if data.get("retention_days") is not None else None
             ),
+            encrypt=bool(data.get("encrypt", False)),
+            password_env=(
+                str(data["password_env"]) if data.get("password_env") else None
+            ),
+            protected_tags=list(data.get("protected_tags", ["pinned", "keep"])),
             exclude_patterns=list(data.get("exclude_patterns", []))
         )
         config.validate()

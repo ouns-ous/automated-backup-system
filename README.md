@@ -1,6 +1,6 @@
 # ByteVault: Automated Data & File Backup System
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](https://github.com/ouns-ous/automated-backup-system)
+[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](https://github.com/ouns-ous/automated-backup-system)
 [![Python Version](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
 [![Integrity Check](https://img.shields.io/badge/integrity-SHA--256-green.svg)](https://en.wikipedia.org/wiki/SHA-2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -17,7 +17,13 @@ ByteVault is a resilient, modular, and autonomous Python backup utility engineer
 - **Cryptographic Verification**:
   - Generates verifiable `.manifest.json` state metadata for every snapshot.
   - Verifies archive consistency and individual file SHA-256 hashes across `zip`, `tar`, `tar.gz`, and `none` (mirror) modes before and after restoration.
-- **File Revision History & Point-in-Time Single-File Recovery (New in v1.2)**:
+- **Authenticated AES-256-GCM Archive Encryption (New in v1.3)**:
+  - Password-protected vault encryption (`--encrypt`, `--password`, `--password-env`, or `BYTEVAULT_PASSWORD`) using PBKDF2-HMAC-SHA256 key derivation and AES-256-GCM bound to each snapshot ID.
+  - Seamless in-memory decryption for `verify`, `restore`, `history --restore-snapshot`, and `doctor` diagnostics.
+- **Snapshot Tags, Notes & Retention Pinning (New in v1.3)**:
+  - Annotate snapshots at creation (`--tag`, `--note`) or manage them afterward with `tag`, and filter with `list --tag`.
+  - Protect milestone snapshots (`pinned`, `keep`, or `--protect-tag`) from retention pruning along with their full incremental dependency chains.
+- **File Revision History & Point-in-Time Single-File Recovery (v1.2)**:
   - Trace any file or glob pattern chronologically across all snapshots (`ADDED`, `MODIFIED`, `UNCHANGED`, `DELETED`) with `history`.
   - Restore a specific historical revision of a single file without extracting the entire snapshot.
 - **Vault Health Doctor & Duplicate Waste Analyzer (New in v1.2)**:
@@ -47,9 +53,10 @@ ByteVault is a resilient, modular, and autonomous Python backup utility engineer
 ```text
 automated-backup-system/
 ├── automated_backup/
-│   ├── __init__.py          # Package metadata & version (v1.2.0)
+│   ├── __init__.py          # Package metadata & version (v1.3.0)
 │   ├── cli.py               # Comprehensive CLI with all subcommands
 │   ├── config.py            # Dataclass configuration loader & validator
+│   ├── crypto.py            # PBKDF2-HMAC-SHA256 + AES-256-GCM archive encryption
 │   ├── dashboard.py         # Visual HTML dashboard & Markdown exporter
 │   ├── doctor.py            # Vault health, chain integrity & orphan diagnostics
 │   ├── engine.py            # Full/incremental backup engine & archiver
@@ -63,6 +70,7 @@ automated-backup-system/
 ├── tests/
 │   ├── __init__.py
 │   ├── test_cli.py          # End-to-end CLI workflow tests
+│   ├── test_crypto_and_tags.py  # AES-256-GCM encryption, tagging & pinning tests
 │   ├── test_dashboard.py    # Dashboard & HTML report generator tests
 │   ├── test_doctor.py       # Vault diagnostics, chain & orphan tests
 │   ├── test_engine.py       # Full, incremental & multi-format verification tests
@@ -228,14 +236,34 @@ python main.py doctor --config backup_config.json --json
 Enforce retention limits manually:
 
 ```bash
-python main.py prune --config backup_config.json --keep 3
+python main.py prune --config backup_config.json --keep 3 --protect-tag pinned
+```
+
+### 13. Encrypted Backups & Snapshot Tagging (v1.3)
+
+Create an encrypted, tagged snapshot and verify/restore it with a password or `BYTEVAULT_PASSWORD`:
+
+```bash
+# Encrypted backup with tags and note
+python main.py run --config backup_config.json --encrypt --password "my-secret" --tag pinned --note "Pre-release"
+
+# Add/remove tags or update notes on an existing snapshot
+python main.py tag --config backup_config.json --snapshot latest --add milestone --note "Verified build"
+
+# Filter snapshots by tag
+python main.py list --config backup_config.json --tag pinned
+
+# Verify, audit, and restore encrypted snapshots
+python main.py verify --config backup_config.json --password "my-secret"
+python main.py doctor --config backup_config.json --password "my-secret"
+python main.py restore --config backup_config.json --target ./restored_data --password "my-secret"
 ```
 
 ---
 
 ## Testing & Quality Assurance
 
-Run the automated test suite with Python's built-in `unittest` (26 test cases):
+Run the automated test suite with Python's built-in `unittest` (32 test cases):
 
 ```bash
 python -m unittest discover -s tests -v

@@ -6,6 +6,7 @@ and snapshot manifest generation.
 
 from datetime import datetime
 import hashlib
+import io
 import json
 import logging
 import os
@@ -16,6 +17,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import zipfile
 
 from automated_backup.config import BackupConfig
+from automated_backup.crypto import (
+    DecryptionError,
+    decrypt_to_bytes,
+    encrypt_file,
+    resolve_password,
+)
 from automated_backup.hasher import (
     calculate_file_hash,
     compare_manifests,
@@ -39,22 +46,80 @@ class BackupEngine:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         return f"{self.config.task_name}_{ts}_{snapshot_type}"
 
-    def get_existing_snapshots(self) -> List[Dict[str, Any]]:
+    @staticmethod
+    def normalize_tags(tags: Optional[List[str]]) -> List[str]:
+        """Normalize, lowercase, and deduplicate snapshot tags while preserving order."""
+        seen = set()
+        result: List[str] = []
+        for raw in tags or []:
+            tag = raw.strip().lower()
+            if tag and tag not in seen:
+                seen.add(tag)
+                result.append(tag)
+        return result
+
+    def get_existing_snapshots(self, tag: Optional[str] = None) -> List[Dict[str, Any]]:
         """Find and parse all manifest files in the destination directory, sorted oldest to newest."""
         manifest_files = sorted(
             self.dest_dir.glob(f"{self.config.task_name}_*.manifest.json"),
             key=lambda p: p.stat().st_mtime
         )
         snapshots = []
+        target_tag = tag.strip().lower() if tag else None
         for mf in manifest_files:
             try:
                 with open(mf, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     data["manifest_path"] = str(mf)
+                    if target_tag:
+                        snap_tags = [t.lower() for t in data.get("tags", [])]
+                        if target_tag not in snap_tags:
+                            continue
                     snapshots.append(data)
             except (json.JSONDecodeError, OSError) as e:
                 logger.warning(f"Failed to read snapshot manifest {mf}: {e}")
         return snapshots
+
+    def update_snapshot_tags(
+        self,
+        snapshot_id: str,
+        add_tags: Optional[List[str]] = None,
+        remove_tags: Optional[List[str]] = None,
+        note: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Add or remove tags and optionally update the note on an existing snapshot."""
+        if snapshot_id == "latest":
+            latest = self.get_latest_snapshot()
+            if not latest:
+                raise FileNotFoundError("No snapshots found to tag.")
+            manifest_path = Path(latest["manifest_path"])
+        else:
+            manifest_path = self.dest_dir / f"{snapshot_id}.manifest.json"
+            if not manifest_path.is_file():
+                candidates = list(self.dest_dir.glob(f"*{snapshot_id}*.manifest.json"))
+                if not candidates:
+                    raise FileNotFoundError(f"Snapshot manifest not found: {snapshot_id}")
+                manifest_path = candidates[0]
+
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        current_tags = self.normalize_tags(data.get("tags", []))
+        to_remove = set(self.normalize_tags(remove_tags))
+        updated_tags = [t for t in current_tags if t not in to_remove]
+        for t in self.normalize_tags(add_tags):
+            if t not in updated_tags:
+                updated_tags.append(t)
+
+        data["tags"] = updated_tags
+        if note is not None:
+            data["note"] = note
+
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+        data["manifest_path"] = str(manifest_path)
+        return data
 
     def get_latest_snapshot(self) -> Optional[Dict[str, Any]]:
         """Get the most recent snapshot for the configured task, or None if no prior snapshots exist."""
@@ -97,18 +162,41 @@ class BackupEngine:
     def run_backup(
         self,
         force_full: bool = False,
-        dry_run: bool = False
+        dry_run: bool = False,
+        encrypt: Optional[bool] = None,
+        password: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        note: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute a backup operation.
 
         Args:
             force_full: If True, forces a full backup even if incremental is enabled.
             dry_run: If True, simulates changes without writing archives or manifests.
+            encrypt: Override config.encrypt to enable/disable AES-256-GCM encryption.
+            password: Password for archive encryption (falls back to config/env).
+            tags: Optional tags to attach to the created snapshot.
+            note: Optional human-readable note for the snapshot.
 
         Returns:
             Summary dictionary containing snapshot details and statistics.
         """
         start_time = datetime.now()
+        should_encrypt = self.config.encrypt if encrypt is None else encrypt
+        if should_encrypt and self.config.compression.lower() == "none":
+            raise ValueError(
+                "Encryption requires an archive format ('zip', 'tar.gz', or 'tar'), not 'none'."
+            )
+
+        resolved_password: Optional[str] = None
+        if should_encrypt and not dry_run:
+            resolved_password = resolve_password(
+                password=password,
+                password_env=self.config.password_env,
+                required=True,
+            )
+
+        norm_tags = self.normalize_tags(tags)
         current_manifest, path_lookup = self.scan_all_sources()
 
         latest_snapshot = self.get_latest_snapshot()
@@ -181,6 +269,9 @@ class BackupEngine:
                 "files_to_pack_count": len(files_to_pack),
                 "total_bytes": total_bytes,
                 "changes_summary": changes_summary,
+                "encrypted": should_encrypt,
+                "tags": norm_tags,
+                "note": note,
                 "duration_seconds": round(duration, 3),
             }
 
@@ -190,6 +281,26 @@ class BackupEngine:
             files_to_pack=files_to_pack,
             path_lookup=path_lookup
         )
+
+        encryption_meta: Optional[Dict[str, Any]] = None
+        if should_encrypt:
+            plaintext_sha256 = calculate_file_hash(archive_path)
+            enc_name = f"{archive_name}.enc"
+            enc_path = self.dest_dir / enc_name
+            encrypt_file(
+                archive_path,
+                enc_path,
+                password=resolved_password,  # type: ignore[arg-type]
+                aad=snapshot_id.encode("utf-8"),
+            )
+            archive_path.unlink()
+            archive_name = enc_name
+            archive_path = enc_path
+            encryption_meta = {
+                "cipher": "AES-256-GCM",
+                "kdf": "PBKDF2-HMAC-SHA256",
+                "plaintext_sha256": plaintext_sha256,
+            }
 
         # Compute archive checksum and size
         if archive_path.is_file():
@@ -211,12 +322,18 @@ class BackupEngine:
             "archive_name": archive_name,
             "archive_sha256": archive_sha256,
             "archive_size_bytes": archive_size,
+            "encrypted": should_encrypt,
+            "tags": norm_tags,
             "files_packed_count": len(files_to_pack),
             "packed_bytes": total_bytes,
             "changes_summary": changes_summary,
             "included_files": included_files_meta,
             "full_state": reconstructed_state,
         }
+        if encryption_meta is not None:
+            manifest_data["encryption"] = encryption_meta
+        if note is not None:
+            manifest_data["note"] = note
 
         manifest_file = self.dest_dir / f"{snapshot_id}.manifest.json"
         with open(manifest_file, "w", encoding="utf-8") as f:
@@ -272,11 +389,12 @@ class BackupEngine:
         else:
             raise ValueError(f"Unsupported compression: {compression}")
 
-    def verify_snapshot(self, snapshot_id: str) -> Dict[str, Any]:
+    def verify_snapshot(self, snapshot_id: str, password: Optional[str] = None) -> Dict[str, Any]:
         """Verify the integrity of a snapshot archive and its files against its manifest.
 
         Args:
             snapshot_id: ID of the snapshot to verify.
+            password: Optional decryption password for encrypted snapshots.
 
         Returns:
             Dictionary with validation status, discrepancies, and details.
@@ -310,21 +428,81 @@ class BackupEngine:
                     "error": f"Archive hash mismatch! Recorded: {recorded_hash}, Actual: {actual_hash}"
                 }
 
-        # Test archive integrity across all supported formats
         compression = manifest_data.get("compression", "zip").lower()
         included_files = manifest_data.get("included_files", {})
+        is_encrypted = bool(manifest_data.get("encrypted", False))
+        archive_source: Any = archive_path
+
+        if is_encrypted:
+            resolved_pw = resolve_password(
+                password=password,
+                password_env=self.config.password_env,
+                required=False,
+            )
+            if not resolved_pw:
+                return {
+                    "valid": False,
+                    "locked": True,
+                    "encrypted": True,
+                    "snapshot_id": snapshot_id,
+                    "error": f"Snapshot {snapshot_id} is encrypted; provide a password to verify archive contents.",
+                }
+            try:
+                plaintext_bytes = decrypt_to_bytes(
+                    archive_path,
+                    password=resolved_pw,
+                    aad=snapshot_id.encode("utf-8"),
+                )
+            except (DecryptionError, RuntimeError) as exc:
+                return {
+                    "valid": False,
+                    "encrypted": True,
+                    "snapshot_id": snapshot_id,
+                    "error": str(exc),
+                }
+
+            expected_plain = manifest_data.get("encryption", {}).get("plaintext_sha256")
+            if expected_plain:
+                actual_plain = hashlib.sha256(plaintext_bytes).hexdigest()
+                if actual_plain != expected_plain:
+                    return {
+                        "valid": False,
+                        "encrypted": True,
+                        "snapshot_id": snapshot_id,
+                        "error": "Decrypted archive plaintext SHA-256 mismatch.",
+                    }
+            archive_source = io.BytesIO(plaintext_bytes)
+
+        err = self._verify_archive_contents(archive_source, compression, included_files)
+        if err:
+            return {"valid": False, "encrypted": is_encrypted, **err}
+
+        return {
+            "valid": True,
+            "snapshot_id": snapshot_id,
+            "type": manifest_data.get("type"),
+            "encrypted": is_encrypted,
+            "files_packed": manifest_data.get("files_packed_count"),
+            "archive_sha256": manifest_data.get("archive_sha256"),
+            "verified_at": datetime.now().isoformat(),
+        }
+
+    def _verify_archive_contents(
+        self,
+        archive_source: Any,
+        compression: str,
+        included_files: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Verify member structure and per-file SHA-256 digests from a path or BytesIO."""
         corrupt_files: List[str] = []
         missing_files: List[str] = []
 
-        if compression == "zip" and archive_path.is_file():
+        if compression == "zip":
             try:
-                with zipfile.ZipFile(archive_path, "r") as zf:
+                with zipfile.ZipFile(archive_source, "r") as zf:
                     bad_file = zf.testzip()
                     if bad_file:
-                        return {
-                            "valid": False,
-                            "error": f"Corrupt file in zip archive: {bad_file}"
-                        }
+                        return {"error": f"Corrupt file in zip archive: {bad_file}"}
                     names = set(zf.namelist())
                     for rel_key, item in included_files.items():
                         arc_name = rel_key if rel_key in names else item.get("rel_path", rel_key)
@@ -337,12 +515,17 @@ class BackupEngine:
                             if computed != expected_hash:
                                 corrupt_files.append(rel_key)
             except Exception as e:
-                return {"valid": False, "error": f"Failed reading zip archive: {e}"}
+                return {"error": f"Failed reading zip archive: {e}"}
 
-        elif compression in ("tar.gz", "tar") and archive_path.is_file():
+        elif compression in ("tar.gz", "tar"):
             mode = "r:gz" if compression == "tar.gz" else "r"
+            open_kwargs: Dict[str, Any] = {"mode": mode}
+            if isinstance(archive_source, io.BytesIO):
+                open_kwargs["fileobj"] = archive_source
+            else:
+                open_kwargs["name"] = archive_source
             try:
-                with tarfile.open(archive_path, mode=mode) as tf:
+                with tarfile.open(**open_kwargs) as tf:
                     members_by_name = {m.name: m for m in tf.getmembers() if m.isfile()}
                     for rel_key, item in included_files.items():
                         arc_name = rel_key if rel_key in members_by_name else item.get("rel_path", rel_key)
@@ -359,13 +542,13 @@ class BackupEngine:
                                 if computed != expected_hash:
                                     corrupt_files.append(rel_key)
             except Exception as e:
-                return {"valid": False, "error": f"Failed reading tar archive: {e}"}
+                return {"error": f"Failed reading tar archive: {e}"}
 
-        elif compression == "none" and archive_path.is_dir():
+        elif compression == "none" and isinstance(archive_source, Path) and archive_source.is_dir():
             for rel_key, item in included_files.items():
-                target_file = archive_path / rel_key
+                target_file = archive_source / rel_key
                 if not target_file.is_file():
-                    target_file = archive_path / item.get("rel_path", rel_key)
+                    target_file = archive_source / item.get("rel_path", rel_key)
                 if not target_file.is_file():
                     missing_files.append(rel_key)
                     continue
@@ -376,25 +559,10 @@ class BackupEngine:
                         corrupt_files.append(rel_key)
 
         if missing_files:
-            return {
-                "valid": False,
-                "error": f"Missing files in archive: {missing_files}"
-            }
-
+            return {"error": f"Missing files in archive: {missing_files}"}
         if corrupt_files:
-            return {
-                "valid": False,
-                "error": f"Hash mismatch for files within archive: {corrupt_files}"
-            }
-
-        return {
-            "valid": True,
-            "snapshot_id": snapshot_id,
-            "type": manifest_data.get("type"),
-            "files_packed": manifest_data.get("files_packed_count"),
-            "archive_sha256": manifest_data.get("archive_sha256"),
-            "verified_at": datetime.now().isoformat(),
-        }
+            return {"error": f"Hash mismatch for files within archive: {corrupt_files}"}
+        return None
 
     @staticmethod
     def _hash_stream(stream: Any, chunk_size: int = 65536) -> str:

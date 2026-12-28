@@ -128,6 +128,7 @@ class FileHistoryEngine:
         snapshot_id: str,
         target_dir: Path,
         verify_checksum: bool = True,
+        password: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Restore a single historical file version from a specified snapshot.
 
@@ -162,6 +163,8 @@ class FileHistoryEngine:
             verify_checksums=verify_checksum,
             include_patterns=[norm_query],
             overwrite=True,
+            password=password,
+            password_env=self.config.password_env,
         )
 
     def find_duplicate_files(self, snapshot_id: str = "latest") -> Dict[str, Any]:

@@ -34,6 +34,11 @@ def print_backup_summary(result: Dict[str, Any]) -> None:
         table.add_row("[bold]Status:[/bold]", f"[{status_color}]{result.get('status', 'N/A').upper()}[/{status_color}]")
         table.add_row("[bold]Snapshot ID:[/bold]", result.get("snapshot_id", "N/A"))
         table.add_row("[bold]Type:[/bold]", result.get("type", "N/A").upper())
+        table.add_row("[bold]Encrypted:[/bold]", "AES-256-GCM" if result.get("encrypted") else "No")
+        if result.get("tags"):
+            table.add_row("[bold]Tags:[/bold]", ", ".join(result["tags"]))
+        if result.get("note"):
+            table.add_row("[bold]Note:[/bold]", str(result["note"]))
         table.add_row("[bold]Files Packed:[/bold]", str(result.get("files_packed_count", result.get("files_to_pack_count", 0))))
         table.add_row("[bold]Packed Size:[/bold]", format_bytes(result.get("packed_bytes", result.get("total_bytes", 0))))
         if "archive_size_bytes" in result:
@@ -54,6 +59,11 @@ def print_backup_summary(result: Dict[str, Any]) -> None:
         print(f"Status:       {result.get('status', 'N/A').upper()}")
         print(f"Snapshot ID:  {result.get('snapshot_id', 'N/A')}")
         print(f"Type:         {result.get('type', 'N/A').upper()}")
+        print(f"Encrypted:    {'AES-256-GCM' if result.get('encrypted') else 'No'}")
+        if result.get("tags"):
+            print(f"Tags:         {', '.join(result['tags'])}")
+        if result.get("note"):
+            print(f"Note:         {result['note']}")
         print(f"Files Packed: {result.get('files_packed_count', result.get('files_to_pack_count', 0))}")
         print(f"Packed Size:  {format_bytes(result.get('packed_bytes', result.get('total_bytes', 0)))}")
         if "archive_size_bytes" in result:
@@ -78,29 +88,35 @@ def print_snapshot_list(snapshots: List[Dict[str, Any]]) -> None:
         table = Table(title="Recorded Snapshots", show_lines=True)
         table.add_column("Snapshot ID", style="cyan", no_wrap=True)
         table.add_column("Type", style="magenta")
+        table.add_column("Enc", justify="center")
         table.add_column("Timestamp", style="dim")
         table.add_column("Files", justify="right")
         table.add_column("Archive Size", justify="right")
+        table.add_column("Tags", style="green")
         table.add_column("Base Snapshot", style="dim")
 
         for s in snapshots:
             table.add_row(
                 s.get("snapshot_id", "N/A"),
                 s.get("type", "N/A").upper(),
+                "Yes" if s.get("encrypted") else "-",
                 s.get("timestamp", "N/A")[:19],
                 str(s.get("files_packed_count", 0)),
                 format_bytes(s.get("archive_size_bytes", 0)),
+                ", ".join(s.get("tags", [])) or "-",
                 s.get("base_snapshot_id") or "None (Full)",
             )
         console.print(table)
     except ImportError:
-        print(f"{'Snapshot ID':<35} {'Type':<6} {'Files':<6} {'Archive Size':<12} {'Base'}")
-        print("-" * 75)
+        print(f"{'Snapshot ID':<35} {'Type':<6} {'Enc':<4} {'Files':<6} {'Archive Size':<12} {'Tags':<16} {'Base'}")
+        print("-" * 96)
         for s in snapshots:
             print(
                 f"{s.get('snapshot_id', 'N/A'):<35} "
                 f"{s.get('type', 'N/A').upper():<6} "
+                f"{('Yes' if s.get('encrypted') else '-'):<4} "
                 f"{s.get('files_packed_count', 0):<6} "
                 f"{format_bytes(s.get('archive_size_bytes', 0)):<12} "
+                f"{(', '.join(s.get('tags', [])) or '-'):<16} "
                 f"{s.get('base_snapshot_id') or '-'}"
             )
