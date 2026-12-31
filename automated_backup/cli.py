@@ -13,6 +13,7 @@ import sys
 from typing import Optional
 
 from automated_backup import __version__
+from automated_backup.compactor import SnapshotCompactor
 from automated_backup.config import BackupConfig, create_default_config, load_config
 from automated_backup.crypto import resolve_password
 from automated_backup.dashboard import DashboardGenerator
@@ -27,6 +28,7 @@ from automated_backup.reporter import (
 )
 from automated_backup.restore import RestoreEngine
 from automated_backup.retention import RetentionManager
+from automated_backup.sync import VaultSync
 from automated_backup.watcher import BackupWatcher
 
 
@@ -175,6 +177,40 @@ def main(argv=None) -> int:
     tag_parser.add_argument("--add", action="append", help="Tag to add (repeatable)")
     tag_parser.add_argument("--remove", action="append", help="Tag to remove (repeatable)")
     tag_parser.add_argument("--note", help="Set or update snapshot note")
+
+    # Command: compact
+    compact_parser = subparsers.add_parser(
+        "compact",
+        help="Consolidate an incremental snapshot chain into a standalone full snapshot",
+    )
+    compact_parser.add_argument("-s", "--snapshot", default="latest", help="Snapshot ID or 'latest'")
+    compact_parser.add_argument("-c", "--config", help="Path to JSON configuration file")
+    compact_parser.add_argument("--dest", help="Override backup destination directory")
+    compact_parser.add_argument(
+        "--prune-chain",
+        action="store_true",
+        help="Remove obsolete unreferenced chain snapshots after compaction",
+    )
+    compact_parser.add_argument("--dry-run", action="store_true", help="Preview compaction without modifying vault")
+    compact_parser.add_argument("--encrypt", action="store_true", help="Encrypt compacted archive with AES-256-GCM")
+    compact_parser.add_argument("--password", help="Password for encrypted chain/output")
+    compact_parser.add_argument("--password-env", help="Environment variable holding password")
+    compact_parser.add_argument("--tag", action="append", help="Additional tag for compacted snapshot (repeatable)")
+    compact_parser.add_argument("--note", help="Optional note for compacted snapshot")
+    compact_parser.add_argument("--json", action="store_true", help="Output compaction result as JSON")
+
+    # Command: sync
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="Replicate vault snapshots to a secondary destination directory",
+    )
+    sync_parser.add_argument("-t", "--target", required=True, help="Target secondary vault directory")
+    sync_parser.add_argument("-c", "--config", help="Path to JSON configuration file")
+    sync_parser.add_argument("--dest", help="Override primary backup destination directory")
+    sync_parser.add_argument("--mirror", action="store_true", help="Remove stale task snapshots in target")
+    sync_parser.add_argument("--no-verify", action="store_true", help="Skip SHA-256 verification after copying")
+    sync_parser.add_argument("--dry-run", action="store_true", help="Preview sync plan without modifying target")
+    sync_parser.add_argument("--json", action="store_true", help="Output sync summary as JSON")
 
     args = parser.parse_args(argv)
     setup_logging(args.verbose)
@@ -454,6 +490,62 @@ def main(argv=None) -> int:
         if updated.get("note"):
             print(f"  Note: {updated['note']}")
         return 0
+
+    elif args.command == "compact":
+        compactor = SnapshotCompactor(config)
+        res = compactor.compact(
+            snapshot_id=args.snapshot,
+            prune_chain=args.prune_chain,
+            dry_run=args.dry_run,
+            encrypt=True if args.encrypt else None,
+            password=cli_password,
+            tags=args.tag,
+            note=args.note,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            status = res.get("status", "unknown").upper()
+            print(f"\n=== ByteVault Compaction ({status}) ===")
+            print(f"Source Snapshot:   {res.get('source_snapshot_id')}")
+            print(f"Chain Ancestors:   {len(res.get('chain_dependencies', []))}")
+            if res.get("new_snapshot_id"):
+                print(f"Compacted Full ID: {res['new_snapshot_id']}")
+                print(f"Archive Size:      {format_bytes(res.get('archive_size_bytes', 0))}")
+            print(f"Files Covered:     {res.get('files_packed_count', 0)} ({format_bytes(res.get('total_bytes', 0))})")
+            if res.get("dry_run"):
+                would_prune = res.get("would_prune", [])
+                print(f"Would Prune:       {len(would_prune)} snapshot(s)")
+            elif res.get("pruned_snapshots"):
+                print(
+                    f"Pruned Chain:      {len(res['pruned_snapshots'])} snapshot(s), "
+                    f"freed {format_bytes(res.get('freed_bytes', 0))}"
+                )
+            print()
+        return 0
+
+    elif args.command == "sync":
+        syncer = VaultSync(config)
+        res = syncer.sync_to(
+            target_dir=Path(args.target),
+            mirror=args.mirror,
+            verify=not args.no_verify,
+            dry_run=args.dry_run,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"\n=== ByteVault Secondary Sync ({res['status'].upper()}) ===")
+            print(f"Source Vault:      {res['source_vault']}")
+            print(f"Target Vault:      {res['target_vault']}")
+            print(f"Snapshots Synced:  {len(res['copied_snapshots'])} copied, {len(res['skipped_snapshots'])} up-to-date")
+            print(f"Bytes Transferred: {format_bytes(res['bytes_transferred'])}")
+            if res["removed_entries"]:
+                print(f"Mirror Removed:    {len(res['removed_entries'])} item(s) ({format_bytes(res['bytes_reclaimed'])})")
+            if res["errors"]:
+                print(f"Errors:            {res['errors']}")
+            print()
+        return 0 if res["status"] != "error" else 1
 
     return 0
 

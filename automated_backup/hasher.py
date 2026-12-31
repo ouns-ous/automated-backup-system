@@ -27,6 +27,31 @@ def calculate_file_hash(file_path: Path, chunk_size: int = 65536) -> str:
     return hasher.hexdigest()
 
 
+def load_ignore_patterns(
+    source_dir: Path,
+    ignore_filename: str = ".bytevaultignore",
+) -> List[str]:
+    """Load exclusion glob patterns from a `.bytevaultignore` file if present.
+
+    Blank lines and lines starting with `#` are ignored. Leading `/` or `./`
+    prefixes are stripped so patterns match relative paths consistently.
+    """
+    ignore_path = Path(source_dir) / ignore_filename
+    if not ignore_path.is_file():
+        return []
+
+    patterns: List[str] = []
+    with open(ignore_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            cleaned = line[2:] if line.startswith("./") else line.lstrip("/")
+            if cleaned:
+                patterns.append(cleaned)
+    return patterns
+
+
 def is_excluded(relative_path_str: str, patterns: Optional[List[str]]) -> bool:
     """Check whether a relative path matches any exclusion glob patterns.
 

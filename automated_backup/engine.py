@@ -27,6 +27,7 @@ from automated_backup.hasher import (
     calculate_file_hash,
     compare_manifests,
     is_excluded,
+    load_ignore_patterns,
     scan_source,
 )
 
@@ -44,7 +45,13 @@ class BackupEngine:
     def _generate_snapshot_id(self, snapshot_type: str) -> str:
         """Create a unique timestamped snapshot ID."""
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        return f"{self.config.task_name}_{ts}_{snapshot_type}"
+        base_id = f"{self.config.task_name}_{ts}_{snapshot_type}"
+        candidate = base_id
+        counter = 1
+        while (self.dest_dir / f"{candidate}.manifest.json").exists():
+            candidate = f"{base_id}_{counter:02d}"
+            counter += 1
+        return candidate
 
     @staticmethod
     def normalize_tags(tags: Optional[List[str]]) -> List[str]:
@@ -62,7 +69,7 @@ class BackupEngine:
         """Find and parse all manifest files in the destination directory, sorted oldest to newest."""
         manifest_files = sorted(
             self.dest_dir.glob(f"{self.config.task_name}_*.manifest.json"),
-            key=lambda p: p.stat().st_mtime
+            key=lambda p: (p.stat().st_mtime_ns, p.name)
         )
         snapshots = []
         target_tag = tag.strip().lower() if tag else None
@@ -146,7 +153,8 @@ class BackupEngine:
                 continue
 
             folder_prefix = src_path.name if is_multi_source else ""
-            raw_manifest = scan_source(src_path, self.config.exclude_patterns, calculate_hashes=True)
+            effective_excludes = list(self.config.exclude_patterns) + load_ignore_patterns(src_path)
+            raw_manifest = scan_source(src_path, effective_excludes, calculate_hashes=True)
 
             for rel_file, meta in raw_manifest.items():
                 virtual_rel = f"{folder_prefix}/{rel_file}" if folder_prefix else rel_file

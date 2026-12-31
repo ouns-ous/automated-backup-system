@@ -1,6 +1,6 @@
 # ByteVault: Automated Data & File Backup System
 
-[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](https://github.com/ouns-ous/automated-backup-system)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](https://github.com/ouns-ous/automated-backup-system)
 [![Python Version](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
 [![Integrity Check](https://img.shields.io/badge/integrity-SHA--256-green.svg)](https://en.wikipedia.org/wiki/SHA-2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -17,7 +17,15 @@ ByteVault is a resilient, modular, and autonomous Python backup utility engineer
 - **Cryptographic Verification**:
   - Generates verifiable `.manifest.json` state metadata for every snapshot.
   - Verifies archive consistency and individual file SHA-256 hashes across `zip`, `tar`, `tar.gz`, and `none` (mirror) modes before and after restoration.
-- **Authenticated AES-256-GCM Archive Encryption (New in v1.3)**:
+- **Incremental Chain Compaction (New in v1.4)**:
+  - Consolidate long incremental snapshot chains into a verified, standalone `full` snapshot (`compact`), optionally encrypted and preserving tags.
+  - Safely prune obsolete chain ancestors (`--prune-chain`) while protecting pinned milestones and chains referenced by other snapshots.
+- **Secondary Vault Sync & Replica Verification (New in v1.4)**:
+  - Replicate primary vault archives and manifests to a secondary destination (`sync` — e.g. external drive, NAS, or cloud-synced folder) using incremental SHA-256 delta checks.
+  - Supports post-copy integrity verification, `--mirror` cleanup of pruned snapshots, `--dry-run` preview, and `--json` output.
+- **Per-Directory `.bytevaultignore` Rules (New in v1.4)**:
+  - Drop a `.bytevaultignore` file inside any source directory (supporting glob patterns and `#` comments) to automatically exclude files alongside config `exclude_patterns`.
+- **Authenticated AES-256-GCM Archive Encryption (v1.3)**:
   - Password-protected vault encryption (`--encrypt`, `--password`, `--password-env`, or `BYTEVAULT_PASSWORD`) using PBKDF2-HMAC-SHA256 key derivation and AES-256-GCM bound to each snapshot ID.
   - Seamless in-memory decryption for `verify`, `restore`, `history --restore-snapshot`, and `doctor` diagnostics.
 - **Snapshot Tags, Notes & Retention Pinning (New in v1.3)**:
@@ -53,32 +61,36 @@ ByteVault is a resilient, modular, and autonomous Python backup utility engineer
 ```text
 automated-backup-system/
 ├── automated_backup/
-│   ├── __init__.py          # Package metadata & version (v1.3.0)
+│   ├── __init__.py          # Package metadata & version (v1.4.0)
 │   ├── cli.py               # Comprehensive CLI with all subcommands
+│   ├── compactor.py         # Incremental chain consolidation & pruning
 │   ├── config.py            # Dataclass configuration loader & validator
 │   ├── crypto.py            # PBKDF2-HMAC-SHA256 + AES-256-GCM archive encryption
 │   ├── dashboard.py         # Visual HTML dashboard & Markdown exporter
 │   ├── doctor.py            # Vault health, chain integrity & orphan diagnostics
 │   ├── engine.py            # Full/incremental backup engine & archiver
-│   ├── hasher.py            # SHA-256 streaming hasher & manifest diffing
+│   ├── hasher.py            # SHA-256 streaming hasher, ignore loader & manifest diffing
 │   ├── history.py           # File revision history & duplicate file analyzer
 │   ├── inspector.py         # Snapshot inspector & live diff engine
 │   ├── reporter.py          # Formatted reporting (Rich console / ASCII)
 │   ├── restore.py           # Selective snapshot extractor & chain reconstructor
 │   ├── retention.py         # Transitive retention policy & pruning manager
+│   ├── sync.py              # Secondary vault replication & mirror engine
 │   └── watcher.py           # Real-time watcher & debounced auto-sync
 ├── tests/
 │   ├── __init__.py
 │   ├── test_cli.py          # End-to-end CLI workflow tests
+│   ├── test_compactor.py    # Snapshot chain compaction & pruning tests
 │   ├── test_crypto_and_tags.py  # AES-256-GCM encryption, tagging & pinning tests
 │   ├── test_dashboard.py    # Dashboard & HTML report generator tests
 │   ├── test_doctor.py       # Vault diagnostics, chain & orphan tests
 │   ├── test_engine.py       # Full, incremental & multi-format verification tests
-│   ├── test_hasher.py       # Hasher & manifest diff tests
+│   ├── test_hasher.py       # Hasher, .bytevaultignore & manifest diff tests
 │   ├── test_history.py      # File revision history & duplicate analyzer tests
 │   ├── test_inspector.py    # Snapshot inspector & diff tests
 │   ├── test_restore.py      # Selective, dry-run & chain restore tests
 │   ├── test_retention.py    # Retention count, dry-run & transitive chain tests
+│   ├── test_sync.py         # Secondary vault sync, repair & mirror tests
 │   └── test_watcher.py      # Watcher & debounced trigger tests
 ├── config.example.json      # Sample configuration profile
 ├── main.py                  # CLI application entry point
@@ -259,11 +271,25 @@ python main.py doctor --config backup_config.json --password "my-secret"
 python main.py restore --config backup_config.json --target ./restored_data --password "my-secret"
 ```
 
+### 14. Chain Compaction, Secondary Vault Sync & `.bytevaultignore` (v1.4)
+
+Consolidate incremental chains into a standalone full snapshot, replicate your vault off-site, and manage local ignore rules:
+
+```bash
+# Preview and execute chain compaction, pruning obsolete chain ancestors
+python main.py compact --config backup_config.json --dry-run
+python main.py compact --config backup_config.json --prune-chain --tag consolidated
+
+# Replicate vault to a secondary drive/folder with SHA-256 verification and mirror pruning
+python main.py sync --config backup_config.json --target D:/offsite_vault --mirror
+python main.py sync --config backup_config.json --target D:/offsite_vault --dry-run --json
+```
+
 ---
 
 ## Testing & Quality Assurance
 
-Run the automated test suite with Python's built-in `unittest` (32 test cases):
+Run the automated test suite with Python's built-in `unittest` or `pytest` (40 test cases):
 
 ```bash
 python -m unittest discover -s tests -v

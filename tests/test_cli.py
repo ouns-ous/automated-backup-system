@@ -114,6 +114,29 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(diag["health_status"], "WARNING")  # duplicates present, chains valid
         self.assertEqual(diag["valid_snapshots"], 2)
 
+        # 7. compact --prune-chain --json
+        code, compact_out = self._run_cli([
+            "compact", "-c", str(self.config_path),
+            "--prune-chain", "--json",
+        ])
+        self.assertEqual(code, 0)
+        compact_data = json.loads(compact_out)
+        self.assertEqual(compact_data["status"], "success")
+        self.assertEqual(len(compact_data["pruned_snapshots"]), 2)
+
+        # 8. sync --mirror --json
+        replica_dir = self.base_path / "replica"
+        code, sync_out = self._run_cli([
+            "sync", "-c", str(self.config_path),
+            "-t", str(replica_dir),
+            "--mirror", "--json",
+        ])
+        self.assertEqual(code, 0)
+        sync_data = json.loads(sync_out)
+        self.assertEqual(sync_data["status"], "success")
+        self.assertEqual(sync_data["snapshots_total"], 1)
+        self.assertEqual(len(sync_data["copied_snapshots"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

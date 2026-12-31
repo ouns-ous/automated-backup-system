@@ -7,10 +7,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from automated_backup.config import BackupConfig
+from automated_backup.engine import BackupEngine
 from automated_backup.hasher import (
     calculate_file_hash,
     compare_manifests,
     is_excluded,
+    load_ignore_patterns,
     scan_source,
 )
 
@@ -78,6 +81,30 @@ class TestHasher(unittest.TestCase):
         self.assertEqual(diff["modified"], ["file_b.txt"])
         self.assertEqual(diff["deleted"], ["file_c.txt"])
         self.assertEqual(diff["unchanged"], ["file_a.txt"])
+
+    def test_load_bytevaultignore_and_scan_all_sources(self):
+        ignore_file = self.root / ".bytevaultignore"
+        ignore_file.write_text("# comment\n\n*.bak\n./.env\nbuild/*\n", encoding="utf-8")
+
+        patterns = load_ignore_patterns(self.root)
+        self.assertEqual(patterns, ["*.bak", ".env", "build/*"])
+
+        (self.root / "keep.txt").write_text("ok", encoding="utf-8")
+        (self.root / "old.bak").write_text("skip", encoding="utf-8")
+        (self.root / ".env").write_text("SECRET=1", encoding="utf-8")
+        build_dir = self.root / "build"
+        build_dir.mkdir()
+        (build_dir / "out.bin").write_bytes(b"123")
+
+        dest = self.root / "dest"
+        cfg = BackupConfig(task_name="ign_test", source_dirs=[str(self.root)], backup_dest=str(dest))
+        engine = BackupEngine(cfg)
+        manifest, _ = engine.scan_all_sources()
+
+        self.assertIn("keep.txt", manifest)
+        self.assertNotIn("old.bak", manifest)
+        self.assertNotIn(".env", manifest)
+        self.assertNotIn("build/out.bin", manifest)
 
 
 if __name__ == "__main__":

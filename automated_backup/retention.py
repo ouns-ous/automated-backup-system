@@ -27,7 +27,7 @@ class RetentionManager:
         """Retrieve all snapshot manifests for this task, sorted chronologically (oldest first)."""
         manifest_files = sorted(
             self.dest_dir.glob(f"{self.config.task_name}_*.manifest.json"),
-            key=lambda p: p.stat().st_mtime
+            key=lambda p: (p.stat().st_mtime_ns, p.name)
         )
         snapshots = []
         for mf in manifest_files:
